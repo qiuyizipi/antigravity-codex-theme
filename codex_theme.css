@@ -44,7 +44,7 @@ html:not(.dark):not([data-codex-mode="dark"]):not(:has(> body.dark)) body:not(.d
     --codex-text: #1B1F24;
     --codex-text-strong: #000000;
     --codex-text-row: #24292F;
-    --codex-project-title: #16191D;
+    --codex-project-title: #282E38;
     --codex-conv-title: #262B33;
     --codex-text-secondary: #374151;
     --codex-text-muted: #525866;
@@ -122,7 +122,7 @@ body[data-agy-theme].dark {
     --codex-text: #E6E6E6;
     --codex-text-strong: #FFFFFF;
     --codex-text-row: #E0E0E0;
-    --codex-project-title: #F3F4F6;
+    --codex-project-title: #E5E9F0;
     --codex-conv-title: #D5D9E0;
     --codex-text-secondary: #D4D4D4;
     --codex-text-muted: #A1A1AA;
@@ -189,7 +189,7 @@ body[data-agy-theme].dark {
         --codex-text: #E6E6E6;
         --codex-text-strong: #FFFFFF;
         --codex-text-row: #E0E0E0;
-        --codex-project-title: #F3F4F6;
+        --codex-project-title: #E5E9F0;
         --codex-conv-title: #D5D9E0;
         --codex-text-secondary: #D4D4D4;
         --codex-text-muted: #A1A1AA;
@@ -368,7 +368,7 @@ aside {
 [data-testid="conversation-row-sidebar"].bg-sidebar-secondary span.truncate,
 [data-testid="conversation-row-sidebar"][data-selected="true"] span.truncate,
 .agy-sidebar-row[data-selected="true"] span.truncate {
-    color: var(--codex-project-title) !important;
+    color: var(--codex-text) !important;
     font-weight: 500 !important;
     text-shadow: var(--codex-ink-ui) !important;
 }
@@ -400,13 +400,13 @@ aside {
     color: var(--codex-text-muted) !important;
 }
 
-/* 项目文件夹标题：15px 600 纯黑/纯白高对比锚点（明显大过 13.5px 子对话，拉开层级差） */
+/* 项目文件夹标题：15px 600 柔和深炭/柔白锚点（去掉纯黑死墨与描边，保持与 13.5px 子对话的清晰层级） */
 [data-testid="project-header"],
 [data-testid="conversation-list-sidebar"] button:not([data-testid="conversation-row-sidebar"] button):has(svg) {
     font-size: 15px !important;
     line-height: 22px !important;
     font-weight: 600 !important;
-    color: var(--codex-text-strong) !important;
+    color: var(--codex-project-title) !important;
     text-decoration: none !important;
     border-radius: 8px !important;
 }
@@ -417,8 +417,8 @@ aside {
     font-size: 15px !important;
     line-height: 22px !important;
     font-weight: 600 !important;
-    color: var(--codex-text-strong) !important;
-    text-shadow: var(--codex-ink-ui) !important;
+    color: var(--codex-project-title) !important;
+    text-shadow: none !important;
     text-decoration: none !important;
 }
 [data-testid="project-header"]:hover,
@@ -429,7 +429,7 @@ aside {
 [data-testid="project-header"] svg,
 [data-testid="conversation-list-sidebar"] button:not([data-testid="conversation-row-sidebar"] button):has(svg) svg {
     color: var(--codex-project-title) !important;
-    opacity: 0.9 !important;
+    opacity: 0.78 !important;
 }
 
 /* 仅含文字的次级展开按钮（如“显示全部 (9)”）：柔灰小字紧贴所属项目并与下组拉开呼吸间距 */
