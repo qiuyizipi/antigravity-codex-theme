@@ -42,7 +42,7 @@ function parseArgs(argv) {
     const opts = {
         mode: 'install', // install | uninstall | check | doctor | install-plugins
         withCn: false,
-        noTheme: true,
+        noTheme: false,
         noKill: false,
         noUpdate: false,
         noPlugins: false,
@@ -923,7 +923,7 @@ function printBanner(opts) {
         console.log('   说明：保留官方原生页面样式，只同步汉化并注入右侧浮窗');
     } else if (opts.noTheme) {
         console.log('   Antigravity 官方原生页面 + 右侧实时监测小窗口（无损）');
-        console.log('   说明：保留官方原生页面样式（加 --with-theme 可启用 Codex 主题）');
+        console.log('   说明：已启用 --no-theme，保留官方原生页面样式并注入右侧浮窗');
     } else if (opts.withCn) {
         console.log('   Antigravity 一键联动最新中文汉化 + Codex v4.6 主题');
         console.log('   说明：自动同步 Silas-02 最新汉化，再原地无损注入主题');
@@ -1261,6 +1261,7 @@ if (require.main === module) {
     main();
 } else {
     module.exports = {
+        parseArgs,
         readAsarHeader,
         readAsarFile,
         patchAsarInPlace,

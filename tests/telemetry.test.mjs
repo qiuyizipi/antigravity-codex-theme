@@ -374,14 +374,19 @@ test('non-destructive temp ASAR patch and strip round-trip preserves syntax and 
     fs.copyFileSync(LIVE_ASAR, tmpAsar);
     try {
         // Use patchAsarInPlace logic dynamically via vm? Better: require after patching patch_theme exports or run node helper
-        const { readAsarHeader, readAsarFile, patchAsarInPlace, buildInjection, buildMainHotCssInjection, stripCodexTheme, stripMainHotCss, inspectAsar } = require('../patch_theme.js');
+        const { parseArgs, readAsarHeader, readAsarFile, patchAsarInPlace, buildInjection, buildMainHotCssInjection, stripCodexTheme, stripMainHotCss, inspectAsar } = require('../patch_theme.js');
         if (typeof patchAsarInPlace === 'function') {
             const css = fs.readFileSync(path.join(ROOT_DIR, 'codex_theme.css'), 'utf8');
             const origPreload = stripCodexTheme(readAsarFile(tmpAsar, 'dist/preload.js').toString('utf8'));
             const origMain = stripMainHotCss(readAsarFile(tmpAsar, 'dist/main.js').toString('utf8'));
             const beforeInfo = inspectAsar(tmpAsar);
 
-            // 1) Default rail-only mode: preserves native Antigravity UI, injects telemetry rail + dedupe style only
+            assert.equal(parseArgs([]).noTheme, false);
+            assert.equal(parseArgs(['--no-theme']).noTheme, true);
+            assert.equal(parseArgs(['--rail-only']).noTheme, true);
+            assert.equal(parseArgs(['--no-theme', '--with-theme']).noTheme, false);
+
+            // 1) Opt-in --no-theme rail-only mode: preserves native Antigravity UI, injects telemetry rail + dedupe style only
             const railOnlyInject = buildInjection('', null, { noTheme: true });
             assert.ok(railOnlyInject.includes('codex-telemetry-rail-dedupe'));
             assert.equal(railOnlyInject.includes('antigravity-codex-theme-patch'), false);
@@ -401,7 +406,7 @@ test('non-destructive temp ASAR patch and strip round-trip preserves syntax and 
             assert.equal(railInfo.hasTelemetryRail, true);
             assert.equal(railInfo.unpackedCount, beforeInfo.unpackedCount);
 
-            // 2) Full --with-theme opt-in mode
+            // 2) Default full Codex theme + telemetry rail mode
             const nextPreload = origPreload + buildInjection(css, null, { noTheme: false });
             new vm.Script(nextPreload);
             patchAsarInPlace(tmpAsar, tmpAsar, {
