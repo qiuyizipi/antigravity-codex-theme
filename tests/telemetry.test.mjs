@@ -536,6 +536,9 @@ test('non-destructive temp ASAR patch and strip round-trip preserves syntax and 
             // 1) Opt-in --no-theme rail-only mode: preserves native Antigravity UI, injects telemetry rail + dedupe style only
             const railOnlyInject = buildInjection('', null, { noTheme: true });
             assert.ok(railOnlyInject.includes('codex-telemetry-rail-dedupe'));
+            assert.ok(railOnlyInject.includes('`剩 ${w.remainingPct}%`'));
+            assert.equal(railOnlyInject.includes('已用 ${'), false);
+            assert.equal(railOnlyInject.includes('已用 —'), false);
             assert.equal(railOnlyInject.includes('antigravity-codex-theme-patch'), false);
             assert.equal(railOnlyInject.includes('window:set-title-bar-overlay'), false);
             const railPreload = origPreload + railOnlyInject;

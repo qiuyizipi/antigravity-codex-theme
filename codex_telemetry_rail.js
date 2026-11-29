@@ -1775,7 +1775,7 @@ function buildPreloadTelemetryInjection() {
                             <div id="quota-single-wrap">
                                 <div class="bar-track"><div class="bar-fill" id="bar-quota"></div></div>
                                 <div class="quota-meta">
-                                    <span id="quota-active-used">已用 —</span>
+                                    <span id="quota-active-used"></span>
                                     <span id="quota-active-reset">刷新 —</span>
                                 </div>
                             </div>
@@ -2173,7 +2173,7 @@ function buildPreloadTelemetryInjection() {
                             tagEl.textContent = w.windowLabel || '窗口';
                             const pctEl = document.createElement('span');
                             pctEl.className = 'win-pct';
-                            pctEl.textContent = w.remainingPct !== null ? `已用 ${w.usedPct}% · 剩 ${w.remainingPct}%` : (w.disabled ? '不可用' : '—');
+                            pctEl.textContent = w.remainingPct !== null ? `剩 ${w.remainingPct}%` : (w.disabled ? '不可用' : '—');
                             headEl.appendChild(tagEl);
                             headEl.appendChild(pctEl);
 
@@ -2201,7 +2201,7 @@ function buildPreloadTelemetryInjection() {
                         els.quotaSingleWrap.classList.remove('hidden');
                         els.quotaActiveWindows.classList.add('hidden');
                         els.quotaActivePct.textContent = aq.remainingPct !== null ? ('剩 ' + aq.remainingPct + '%') : (aq.disabled ? '不可用' : '—');
-                        els.quotaActiveUsed.textContent = (aq.windowLabel ? aq.windowLabel + ' · ' : '') + (aq.usedPct !== null ? ('已用 ' + aq.usedPct + '%') : '已用 —');
+                        els.quotaActiveUsed.textContent = aq.windowLabel || '';
                         els.quotaActiveReset.textContent = '刷新 ' + fmtCountdown(aq.resetTime);
                         els.barQuota.style.width = aq.remainingPct !== null ? clampNum(aq.remainingPct, 0, 100) + '%' : '0%';
                         setToneClass(els.quotaHero, usedFrac);
@@ -2213,7 +2213,7 @@ function buildPreloadTelemetryInjection() {
                     els.quotaActiveWindows.classList.add('hidden');
                     els.quotaActiveName.textContent = '暂未匹配';
                     els.quotaActivePct.textContent = '—';
-                    els.quotaActiveUsed.textContent = '已用 —';
+                    els.quotaActiveUsed.textContent = '';
                     els.quotaActiveReset.textContent = '刷新 —';
                     els.barQuota.style.width = '0%';
                     setToneClass(els.quotaHero, 0);
@@ -2232,7 +2232,7 @@ function buildPreloadTelemetryInjection() {
                     if (inActiveWindows) continue;
                     const tipParts = [];
                     if (Array.isArray(b.members) && b.members.length > 1) tipParts.push('共享：' + b.members.join('、'));
-                    if (b.remainingPct !== null) tipParts.push(`已用 ${b.usedPct}% · 剩 ${b.remainingPct}%`);
+                    if (b.remainingPct !== null) tipParts.push(`剩 ${b.remainingPct}%`);
                     if (b.resetTime) tipParts.push('刷新 ' + fmtCountdown(b.resetTime));
                     extraRows.push({
                         kind: 'bucket',
@@ -2245,11 +2245,8 @@ function buildPreloadTelemetryInjection() {
                 }
                 const creds = Array.isArray(lastQuota.credits) ? lastQuota.credits : [];
                 for (const c of creds) {
-                    const statParts = [];
-                    if (typeof c.used === 'number') statParts.push('已用 ' + fmtCompact(c.used));
-                    if (typeof c.available === 'number') statParts.push('剩 ' + fmtCompact(c.available));
-                    if (statParts.length) {
-                        extraRows.push({ kind: 'credit', name: c.label, stat: statParts.join(' · '), title: '' });
+                    if (typeof c.available === 'number') {
+                        extraRows.push({ kind: 'credit', name: c.label, stat: '剩 ' + fmtCompact(c.available), title: '' });
                     }
                 }
 
@@ -2312,7 +2309,7 @@ function buildPreloadTelemetryInjection() {
                 els.quotaActiveWindows.classList.add('hidden');
                 els.quotaActiveName.textContent = lastQuota && lastQuota.reason === 'offline' ? '等待本地服务' : '正在同步额度…';
                 els.quotaActivePct.textContent = '—';
-                els.quotaActiveUsed.textContent = '已用 —';
+                els.quotaActiveUsed.textContent = '';
                 els.quotaActiveReset.textContent = '刷新 —';
                 els.barQuota.style.width = '0%';
                 els.bucketList.classList.add('hidden');
