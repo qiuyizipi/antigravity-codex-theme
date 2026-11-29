@@ -364,6 +364,153 @@ test('normalizeQuotaSnapshot normalizes "Five Hour/Weekly Limit Remaining" bucke
     ]);
 });
 
+test('normalizeQuotaSnapshot prevents weekly window from being misclassified as 5h across cross-mentions, underscores, short reset, and duplicate top buckets', () => {
+    // 1) Cross-mention descriptions (with displayName and description-only)
+    const crossMentionDescOnly = telemetry.normalizeQuotaSnapshot({}, {
+        response: {
+            groups: [
+                {
+                    displayName: 'Gemini Models',
+                    buckets: [
+                        {
+                            bucketId: 'b_w',
+                            description: 'You have hit your weekly limit, the 5-hour limit does not currently apply. Resets later.',
+                            remainingFraction: 0.73,
+                            resetTime: Date.now() + 4 * 24 * 3600 * 1000,
+                        },
+                        {
+                            bucketId: 'b_5h',
+                            description: 'You have hit your 5-hour limit, so the weekly limit does not currently apply.',
+                            remainingFraction: 0.92,
+                            resetTime: Date.now() + 3 * 3600 * 1000,
+                        },
+                    ],
+                },
+            ],
+        },
+    }, 'Gemini 4 Neon');
+    assert.deepEqual(crossMentionDescOnly.activeWindows.map((w) => [w.windowLabel, w.remainingPct]), [
+        ['5小时', 92],
+        ['周额度', 73],
+    ]);
+
+    const crossMentionNamed = telemetry.normalizeQuotaSnapshot({}, {
+        response: {
+            groups: [
+                {
+                    displayName: 'Gemini Models',
+                    buckets: [
+                        {
+                            bucketId: 'pool_a',
+                            displayName: 'Weekly Limit Remaining',
+                            description: 'You have hit your weekly limit, the 5-hour limit does not currently apply.',
+                            remainingFraction: 0.73,
+                            resetTime: Date.now() + 3 * 3600 * 1000,
+                        },
+                        {
+                            bucketId: 'pool_b',
+                            displayName: 'Five Hour Limit Remaining',
+                            description: 'You have hit your 5-hour limit, so the weekly limit does not currently apply.',
+                            remainingFraction: 0.92,
+                            resetTime: Date.now() + 2 * 3600 * 1000,
+                        },
+                    ],
+                },
+            ],
+        },
+    }, 'Gemini 4 Neon');
+    assert.deepEqual(crossMentionNamed.activeWindows.map((w) => [w.windowLabel, w.remainingPct]), [
+        ['5小时', 92],
+        ['周额度', 73],
+    ]);
+
+    // 2) Underscore-delimited bucketId / window when weekly reset is < 18h away (e.g. 10h)
+    const underscoreSnap = telemetry.normalizeQuotaSnapshot({}, {
+        response: {
+            groups: [
+                {
+                    displayName: 'Gemini Models',
+                    buckets: [
+                        {
+                            bucketId: 'gemini_weekly',
+                            window: 'QUOTA_WINDOW_WEEKLY',
+                            remainingFraction: 0.73,
+                            resetTime: Date.now() + 10 * 3600 * 1000,
+                        },
+                        {
+                            bucketId: 'gemini_5h',
+                            window: 'QUOTA_WINDOW_5H',
+                            remainingFraction: 0.92,
+                            resetTime: Date.now() + 3 * 3600 * 1000,
+                        },
+                    ],
+                },
+            ],
+        },
+    }, 'Gemini 4 Neon');
+    assert.deepEqual(underscoreSnap.activeWindows.map((w) => [w.windowLabel, w.remainingPct]), [
+        ['5小时', 92],
+        ['周额度', 73],
+    ]);
+
+    // 3) Unlabeled pair: 10h (>6h threshold) and both <6h (2h vs 4h) never produce two '5小时'
+    const fallback10hSnap = telemetry.normalizeQuotaSnapshot({}, {
+        response: {
+            groups: [
+                {
+                    displayName: 'Gemini Models',
+                    buckets: [
+                        { bucketId: 'u1', remainingFraction: 0.73, resetTime: Date.now() + 10 * 3600 * 1000 },
+                        { bucketId: 'u2', remainingFraction: 0.92, resetTime: Date.now() + 3 * 3600 * 1000 },
+                    ],
+                },
+            ],
+        },
+    }, 'Gemini 4 Neon');
+    assert.deepEqual(fallback10hSnap.activeWindows.map((w) => [w.windowLabel, w.remainingPct]), [
+        ['5小时', 92],
+        ['周额度', 73],
+    ]);
+
+    const fallbackBothSub6h = telemetry.normalizeQuotaSnapshot({}, {
+        response: {
+            groups: [
+                {
+                    displayName: 'Gemini Models',
+                    buckets: [
+                        { bucketId: 's1', remainingFraction: 0.73, resetTime: Date.now() + 4 * 3600 * 1000 },
+                        { bucketId: 's2', remainingFraction: 0.92, resetTime: Date.now() + 2 * 3600 * 1000 },
+                    ],
+                },
+            ],
+        },
+    }, 'Gemini 4 Neon');
+    assert.deepEqual(fallbackBothSub6h.activeWindows.map((w) => [w.windowLabel, w.remainingPct]), [
+        ['5小时', 92],
+        ['周额度', 73],
+    ]);
+
+    // 4) Duplicate top-level bucket without bucketId deduplicated against groups
+    const dupTopSnap = telemetry.normalizeQuotaSnapshot({}, {
+        response: {
+            groups: [
+                {
+                    displayName: 'Gemini Models',
+                    buckets: [
+                        { bucketId: 'g_5h', displayName: 'Five Hour Limit', remainingFraction: 0.92, resetTime: Date.now() + 3 * 3600 * 1000 },
+                        { bucketId: 'g_wk', displayName: 'Weekly Limit', remainingFraction: 0.73, resetTime: Date.now() + 4 * 24 * 3600 * 1000 },
+                    ],
+                },
+            ],
+            buckets: [
+                { displayName: 'Gemini Models 5-hour limit', remainingFraction: 0.92, resetTime: Date.now() + 3 * 3600 * 1000 },
+            ],
+        },
+    }, 'Gemini 4 Neon');
+    assert.equal(dupTopSnap.activeWindows.length, 2);
+    assert.deepEqual(dupTopSnap.activeWindows.map((w) => w.windowLabel), ['5小时', '周额度']);
+});
+
 test('non-destructive temp ASAR patch and strip round-trip preserves syntax and unpacked count', { skip: !fs.existsSync(LIVE_ASAR) }, () => {
     const patchSource = fs.readFileSync(path.join(ROOT_DIR, 'patch_theme.js'), 'utf8');
     // Extract pure ASAR helpers by requiring/evaluating non-CLI path in temp script is overkill; inspect patch_theme.js syntax + verify CSS

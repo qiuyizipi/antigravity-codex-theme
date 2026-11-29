@@ -111,13 +111,32 @@ function normalizeQuotaSnapshot(userStatusRes, quotaSummaryRes, currentModelLabe
         if (/\b(?:gpt|openai|o1|o3|o4)\b/i.test(label)) return 'GPT';
         return '其他';
     };
+    const matchWindowText = (text) => {
+        const t = cleanText(text);
+        if (!t) return null;
+        const specs = [
+            ['5小时', /(?:(?:^|[^a-z0-9])(?:5\s*-?\s*h(?:our)?s?|five[\s_-]*hour)(?=$|[^a-z0-9])|5\s*小时)/i],
+            ['周额度', /(?:(?:^|[^a-z0-9])(?:7\s*-?\s*d(?:ays?)?|1\s*-?\s*w(?:eek)?|week(?:ly)?)(?=$|[^a-z0-9])|周额度|每周)/i],
+            ['日额度', /(?:(?:^|[^a-z0-9])(?:24\s*-?\s*h(?:ours?)?|daily)(?=$|[^a-z0-9])|日额度|每日)/i],
+            ['月额度', /(?:(?:^|[^a-z0-9])(?:30\s*-?\s*d(?:ays?)?|month(?:ly)?)(?=$|[^a-z0-9])|月额度|每月)/i],
+        ];
+        let best = null;
+        for (const [label, re] of specs) {
+            const m = re.exec(t);
+            if (!m) continue;
+            if (!best || m.index < best.idx) {
+                best = { label, idx: m.index };
+            }
+        }
+        return best ? best.label : null;
+    };
     const normalizeWindowLabel = (rawWin, rawName, rawDesc, rawBucketId) => {
-        const joined = [rawWin, rawName, rawDesc, rawBucketId].map(cleanText).filter(Boolean).join(' ');
-        if (/(?:5\s*-?\s*h(?:our)?s?\b|five[\s_-]*hour|5小时)/i.test(joined)) return '5小时';
-        if (/(?:\b7\s*-?\s*d(?:ays?)?\b|\b1\s*-?\s*w(?:eek)?\b|\bweek(?:ly)?\b|周额度|每周)/i.test(joined)) return '周额度';
-        if (/(?:\b24\s*-?\s*h(?:ours?)?\b|\bdaily\b|日额度|每日)/i.test(joined)) return '日额度';
-        if (/(?:\b30\s*-?\s*d(?:ays?)?\b|\bmonth(?:ly)?\b|月额度|每月)/i.test(joined)) return '月额度';
-        return cleanText(rawWin) || null;
+        return matchWindowText(rawWin)
+            || matchWindowText(rawName)
+            || matchWindowText(rawBucketId)
+            || matchWindowText(rawDesc)
+            || cleanText(rawWin)
+            || null;
     };
     const isWindowOnlyName = (name) => {
         const t = cleanText(name);
@@ -209,15 +228,42 @@ function normalizeQuotaSnapshot(userStatusRes, quotaSummaryRes, currentModelLabe
 
     // 3. 解析 QuotaSummary 官方分组/配额池（有官方桶时严格只展示桶，不再叠加单模型列表）
     const buckets = [];
-    const seenBucketKeys = new Set();
+    const seenBucketIds = new Set();
+    const seenSemanticKeys = new Set();
     const pushBucket = (item) => {
         if (!item || !item.label) return;
-        const key = item.bucketId
-            ? `id:${item.bucketId}`
-            : `${item.label.toLowerCase()}|${item.windowLabel || ''}`;
-        if (seenBucketKeys.has(key)) return;
-        seenBucketKeys.add(key);
+        const semKey = `${item.label.toLowerCase()}|${item.windowLabel || ''}`;
+        if (item.bucketId && seenBucketIds.has(item.bucketId)) return;
+        if (item.windowLabel && seenSemanticKeys.has(semKey)) return;
+        if (!item.bucketId && !item.windowLabel && seenSemanticKeys.has(semKey)) return;
+        if (item.bucketId) seenBucketIds.add(item.bucketId);
+        seenSemanticKeys.add(semKey);
         buckets.push(item);
+    };
+    const inferMissingWindowLabels = (items, refNowMs) => {
+        if (!Array.isArray(items) || items.length < 2) return;
+        if (!items.some((item) => !item.windowLabel)) return;
+        if (items.length === 2) {
+            const known = items.filter((item) => item.windowLabel === '5小时' || item.windowLabel === '周额度');
+            const missing = items.filter((item) => !item.windowLabel);
+            if (known.length === 1 && missing.length === 1) {
+                missing[0].windowLabel = known[0].windowLabel === '5小时' ? '周额度' : '5小时';
+                return;
+            }
+        }
+        const inferred = [];
+        for (const item of items) {
+            if (item.windowLabel) continue;
+            const rMs = toResetMs(item.resetTime);
+            if (rMs !== null) {
+                item.windowLabel = (rMs - refNowMs) > 6 * 3600 * 1000 ? '周额度' : '5小时';
+                inferred.push({ item, rMs });
+            }
+        }
+        if (items.length === 2 && inferred.length === 2 && inferred.every((x) => x.item.windowLabel === '5小时')) {
+            const pick = inferred[0].rMs > inferred[1].rMs ? inferred[0].item : inferred[1].item;
+            pick.windowLabel = '周额度';
+        }
     };
 
     const nowMs = Date.now();
@@ -269,13 +315,7 @@ function normalizeQuotaSnapshot(userStatusRes, quotaSummaryRes, currentModelLabe
                 });
             }
             if (parsedGroupBuckets.length >= 2) {
-                for (const item of parsedGroupBuckets) {
-                    if (item.windowLabel) continue;
-                    const rMs = toResetMs(item.resetTime);
-                    if (rMs !== null) {
-                        item.windowLabel = (rMs - nowMs) > 18 * 3600 * 1000 ? '周额度' : '5小时';
-                    }
-                }
+                inferMissingWindowLabels(parsedGroupBuckets, nowMs);
                 parsedGroupBuckets.sort((a, b) => windowRank(a.windowLabel) - windowRank(b.windowLabel));
             }
             for (const item of parsedGroupBuckets) pushBucket(item);
@@ -335,9 +375,16 @@ function normalizeQuotaSnapshot(userStatusRes, quotaSummaryRes, currentModelLabe
         });
     }
     if (parsedTopBuckets.length > 1) {
+        const topByGroup = new Map();
         const groupOrder = new Map();
         for (const item of parsedTopBuckets) {
             if (!groupOrder.has(item.groupKey)) groupOrder.set(item.groupKey, groupOrder.size);
+            const list = topByGroup.get(item.groupKey) || [];
+            list.push(item);
+            topByGroup.set(item.groupKey, list);
+        }
+        for (const list of topByGroup.values()) {
+            if (list.length >= 2) inferMissingWindowLabels(list, nowMs);
         }
         parsedTopBuckets.sort((a, b) => {
             const ga = groupOrder.get(a.groupKey) ?? 0;
