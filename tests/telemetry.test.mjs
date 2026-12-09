@@ -224,6 +224,12 @@ test('generated main & preload telemetry scripts pass vm.Script syntax validatio
     assert.ok(preloadScript.includes('lastRequestCount'));
     assert.ok(preloadScript.includes('刚刚更新'));
     assert.ok(mainNoWatch.includes('forceRefresh: true'));
+    assert.ok(mainNoWatch.includes('forceRefresh: false'));
+    assert.ok(mainNoWatch.includes('hasOfficialSummaryBuckets'));
+    assert.ok(mainNoWatch.includes('summaryFetchedAt'));
+    assert.ok(preloadScript.includes('60000'));
+    assert.ok(preloadScript.includes('45000'));
+    assert.ok(preloadScript.includes('15000'));
     assert.ok(mainNoWatch.includes('10000'));
 });
 

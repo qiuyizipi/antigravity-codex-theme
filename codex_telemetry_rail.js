@@ -671,7 +671,7 @@ function buildMainTelemetryInjection(hotCssPath) {
             return { port, csrf, key: port + ':' + csrf };
         }
 
-        function sendRpcOnce(proto, port, csrf, method, bodyText) {
+        function sendRpcOnce(proto, port, csrf, method, bodyText, timeoutMs) {
             return new Promise((resolve, reject) => {
                 const mod = proto === 'https' ? _https : _http;
                 const req = mod.request({
@@ -680,7 +680,7 @@ function buildMainTelemetryInjection(hotCssPath) {
                     path: RPC_SERVICE + method,
                     method: 'POST',
                     rejectUnauthorized: false,
-                    timeout: 4500,
+                    timeout: timeoutMs || 4500,
                     headers: {
                         'Content-Type': 'application/json',
                         'Connect-Protocol-Version': '1',
@@ -719,25 +719,36 @@ function buildMainTelemetryInjection(hotCssPath) {
             });
         }
 
-        async function callLsRpc(ep, method, bodyObj) {
+        async function callLsRpc(ep, method, bodyObj, timeoutMs) {
             const payload = JSON.stringify(bodyObj || {});
             const cachedProto = protocolCache.get(ep.key);
             const order = cachedProto ? [cachedProto, cachedProto === 'https' ? 'http' : 'https'] : ['https', 'http'];
             let lastErr = null;
             for (const proto of order) {
                 try {
-                    const res = await sendRpcOnce(proto, ep.port, ep.csrf, method, payload);
+                    const res = await sendRpcOnce(proto, ep.port, ep.csrf, method, payload, timeoutMs);
                     protocolCache.set(ep.key, proto);
                     return res;
                 } catch (err) {
                     lastErr = err;
+                    if (cachedProto && err && err.message === 'timeout') break;
                 }
             }
             throw lastErr || new Error('rpc_failed');
         }
 
+        function hasOfficialSummaryBuckets(res) {
+            const obj = (res && res.response && typeof res.response === 'object')
+                ? res.response
+                : ((res && res.summary && typeof res.summary === 'object') ? res.summary : res);
+            return Boolean(obj && typeof obj === 'object' && (
+                (Array.isArray(obj.groups) && obj.groups.length > 0)
+                || (Array.isArray(obj.buckets) && obj.buckets.length > 0)
+            ));
+        }
+
         // --- codex:quota-snapshot ---
-        let rawQuotaCache = { key: '', fetchedAt: 0, userStatus: null, quotaSummary: null };
+        let rawQuotaCache = { key: '', fetchedAt: 0, summaryFetchedAt: 0, userStatus: null, quotaSummary: null };
         let quotaInflight = null;
 
         try { _el.ipcMain.removeHandler('codex:quota-snapshot'); } catch {}
@@ -749,23 +760,49 @@ function buildMainTelemetryInjection(hotCssPath) {
                 if (!ep) return { ok: false, reason: 'offline' };
 
                 const now = Date.now();
-                const needFetch = Boolean(force)
-                    || rawQuotaCache.key !== ep.key
+                const wantForce = Boolean(force);
+                const sameKey = rawQuotaCache.key === ep.key;
+                const hasCachedSummary = sameKey && hasOfficialSummaryBuckets(rawQuotaCache.quotaSummary);
+                const needFetch = wantForce
+                    || !sameKey
                     || (!rawQuotaCache.userStatus && !rawQuotaCache.quotaSummary)
                     || (now - rawQuotaCache.fetchedAt > 10000);
 
                 if (needFetch) {
-                    if (!quotaInflight || force) {
+                    if (!quotaInflight || wantForce) {
+                        const fetchSummary = async () => {
+                            if (wantForce || !hasCachedSummary) {
+                                try {
+                                    const s = await callLsRpc(ep, 'RetrieveUserQuotaSummary', { request: {}, forceRefresh: true }, 10000);
+                                    if (hasOfficialSummaryBuckets(s)) return s;
+                                } catch {}
+                            }
+                            return callLsRpc(ep, 'RetrieveUserQuotaSummary', { request: {}, forceRefresh: false }, 4500);
+                        };
                         quotaInflight = Promise.allSettled([
                             callLsRpc(ep, 'GetUserStatus', {}),
-                            callLsRpc(ep, 'RetrieveUserQuotaSummary', { request: {}, forceRefresh: true }),
+                            fetchSummary(),
                         ]).then(([rUser, rSummary]) => {
                             const userStatus = rUser.status === 'fulfilled' ? rUser.value : null;
                             const quotaSummary = rSummary.status === 'fulfilled' ? rSummary.value : null;
-                            if (userStatus || quotaSummary) {
-                                rawQuotaCache = { key: ep.key, fetchedAt: Date.now(), userStatus, quotaSummary };
+                            const nowTs = Date.now();
+                            const prevSameKey = rawQuotaCache.key === ep.key;
+                            const prevHasSummary = prevSameKey && hasOfficialSummaryBuckets(rawQuotaCache.quotaSummary);
+                            const nextUserStatus = userStatus || (prevSameKey ? rawQuotaCache.userStatus : null);
+                            const freshSummaryOk = hasOfficialSummaryBuckets(quotaSummary);
+                            const keepPrevSummary = !freshSummaryOk && prevHasSummary && (nowTs - rawQuotaCache.summaryFetchedAt < 10 * 60 * 1000);
+                            const nextSummary = freshSummaryOk ? quotaSummary : (keepPrevSummary ? rawQuotaCache.quotaSummary : (quotaSummary || null));
+                            const nextSummaryAt = freshSummaryOk ? nowTs : (keepPrevSummary ? rawQuotaCache.summaryFetchedAt : 0);
+                            if (nextUserStatus || nextSummary) {
+                                rawQuotaCache = {
+                                    key: ep.key,
+                                    fetchedAt: nowTs,
+                                    summaryFetchedAt: nextSummaryAt,
+                                    userStatus: nextUserStatus,
+                                    quotaSummary: nextSummary,
+                                };
                             }
-                            return { userStatus, quotaSummary };
+                            return { userStatus: nextUserStatus, quotaSummary: nextSummary };
                         }).finally(() => { quotaInflight = null; });
                     }
                     await quotaInflight;
@@ -1019,8 +1056,8 @@ function buildPreloadTelemetryInjection() {
             return sec.toFixed(1).replace(/\.0$/, '') + 's';
         }
 
-        function fmtCountdown(resetTime) {
-            if (!resetTime) return '—';
+        function parseResetTimeMs(resetTime) {
+            if (!resetTime) return null;
             let ms = null;
             if (typeof resetTime === 'number') ms = resetTime > 1e12 ? resetTime : resetTime * 1000;
             else if (typeof resetTime === 'string') {
@@ -1031,7 +1068,12 @@ function buildPreloadTelemetryInjection() {
                 const na = Number(resetTime.nanos ?? 0);
                 if (Number.isFinite(s) && s > 0) ms = s * 1000 + Math.floor(na / 1e6);
             }
-            if (!ms || !Number.isFinite(ms)) return '—';
+            return (ms && Number.isFinite(ms)) ? ms : null;
+        }
+
+        function fmtCountdown(resetTime) {
+            const ms = parseResetTimeMs(resetTime);
+            if (!ms) return '—';
             const diff = ms - Date.now();
             if (diff <= 60000) return '即将刷新';
             const min = Math.floor(diff / 60000);
@@ -2005,7 +2047,7 @@ function buildPreloadTelemetryInjection() {
                 });
                 const onWindowWake = () => {
                     if (document.hidden) return;
-                    if (Date.now() - lastQuotaAt >= 10000) {
+                    if (Date.now() - lastQuotaAt >= 45000) {
                         void fetchMetrics(false);
                         void fetchQuota(true);
                     }
@@ -2534,7 +2576,7 @@ function buildPreloadTelemetryInjection() {
                             turnEndTimer = null;
                             void fetchQuota(true);
                         }, 1100);
-                    } else if (lastRequestCount > 0 && nextReqCount > lastRequestCount && (Date.now() - lastQuotaAt >= 8000)) {
+                    } else if (lastRequestCount > 0 && nextReqCount > lastRequestCount && (Date.now() - lastQuotaAt >= 15000)) {
                         if (!reqRefreshTimer) {
                             reqRefreshTimer = setTimeout(() => {
                                 reqRefreshTimer = null;
@@ -2592,9 +2634,20 @@ function buildPreloadTelemetryInjection() {
                 updateQuotaFreshnessLabel();
                 const now = Date.now();
                 const mInterval = wasRunning ? 1200 : 2500;
-                const qInterval = wasRunning ? 12000 : 20000;
+                const qInterval = wasRunning ? 20000 : 60000;
                 if (now - lastMetricsAt >= mInterval) void fetchMetrics(false);
-                if (now - lastQuotaAt >= qInterval) void fetchQuota(false);
+                let quotaExpired = false;
+                if (lastQuota && lastQuota.ok && lastQuota.activeQuota) {
+                    const wins = Array.isArray(lastQuota.activeQuota.windows) && lastQuota.activeQuota.windows.length > 0
+                        ? lastQuota.activeQuota.windows
+                        : [lastQuota.activeQuota];
+                    quotaExpired = wins.some((w) => {
+                        const rMs = parseResetTimeMs(w && w.resetTime);
+                        return rMs !== null && rMs <= now;
+                    });
+                }
+                if (quotaExpired && (now - lastQuotaAt >= 15000)) void fetchQuota(true);
+                else if (now - lastQuotaAt >= qInterval) void fetchQuota(false);
                 if (now - lastCountdownTickAt >= 15000 && lastQuota && lastQuota.ok) {
                     lastCountdownTickAt = now;
                     renderData();
