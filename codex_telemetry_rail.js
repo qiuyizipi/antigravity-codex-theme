@@ -597,6 +597,207 @@ function normalizeQuotaSnapshot(userStatusRes, quotaSummaryRes, currentModelLabe
     };
 }
 
+function extractGeneratorSlot(generator) {
+    const chat = generator && generator.chatModel;
+    if (!chat || typeof chat !== 'object') return null;
+
+    const parseNonNegInt = (v) => {
+        if (typeof v === 'number') return Number.isSafeInteger(v) && v >= 0 ? v : null;
+        if (typeof v === 'string' && /^\d+$/.test(v.trim())) {
+            const n = Number(v.trim());
+            return Number.isSafeInteger(n) && n >= 0 ? n : null;
+        }
+        return null;
+    };
+
+    const parseDur = (v) => {
+        if (typeof v === 'number') return Number.isFinite(v) && v >= 0 ? v : null;
+        if (typeof v === 'string' && /^\d+(?:\.\d+)?s$/.test(v.trim())) {
+            const secs = Number(v.trim().slice(0, -1));
+            return Number.isFinite(secs) && secs >= 0 ? secs : null;
+        }
+        if (v && typeof v === 'object') {
+            if (v.seconds === undefined && v.nanos === undefined) return null;
+            const secPart = Number(v.seconds ?? 0);
+            const nanoPart = Number(v.nanos ?? 0);
+            if (!Number.isSafeInteger(secPart) || secPart < 0 || !Number.isInteger(nanoPart) || nanoPart < 0 || nanoPart >= 1e9) {
+                return null;
+            }
+            const total = secPart + nanoPart / 1e9;
+            return Number.isFinite(total) && total >= 0 ? total : null;
+        }
+        return null;
+    };
+
+    const u = chat.usage && typeof chat.usage === 'object' ? chat.usage : {};
+    const inp = parseNonNegInt(u.inputTokens);
+    const rd = u.cacheReadTokens !== undefined ? parseNonNegInt(u.cacheReadTokens) : 0;
+    const wr = u.cacheWriteTokens !== undefined ? parseNonNegInt(u.cacheWriteTokens) : 0;
+    let cache = null;
+    if (inp !== null && rd !== null && wr !== null) {
+        const tot = inp + rd + wr;
+        if (Number.isSafeInteger(tot) && tot >= 0 && rd + wr <= tot) {
+            cache = { readTokens: rd, writeTokens: wr, totalTokens: tot };
+        }
+    }
+
+    const ttft = parseDur(chat.timeToFirstToken);
+    const dur = parseDur(chat.streamingDuration);
+    const totalOut = parseNonNegInt(u.outputTokens);
+    const visOut = parseNonNegInt(u.responseOutputTokens);
+    const thinkOut = parseNonNegInt(u.thinkingOutputTokens);
+    const generated = visOut !== null
+        ? visOut
+        : (totalOut !== null && thinkOut !== null ? Math.max(0, totalOut - thinkOut) : totalOut);
+    const isReliable = Boolean(
+        generated !== null &&
+        generated > 0 &&
+        dur !== null &&
+        dur >= 0.3 &&
+        !(ttft !== null && ttft >= 2 && dur < 1 && ttft / dur >= 20)
+    );
+    const speed = (ttft !== null || isReliable)
+        ? {
+            ttft,
+            duration: isReliable ? dur : null,
+            responseTokens: isReliable ? generated : null,
+            tps: isReliable ? generated / dur : null,
+        }
+        : null;
+
+    const cm = chat.chatStartMetadata && chat.chatStartMetadata.contextWindowMetadata;
+    const rawMax = cm && typeof cm === 'object' ? parseNonNegInt(cm.maxContextTokens) : null;
+    const maxTokens = rawMax !== null && rawMax > 0 ? rawMax : null;
+    const estimatedUsed = cm && typeof cm === 'object' ? parseNonNegInt(cm.estimatedTokensUsed) : null;
+
+    let actualUsed = null;
+    if (cache && cache.totalTokens > 0) {
+        const replyTokens = visOut !== null
+            ? visOut
+            : (totalOut !== null && thinkOut !== null ? Math.max(0, totalOut - thinkOut) : (totalOut ?? 0));
+        actualUsed = cache.totalTokens + replyTokens;
+    }
+    const usedTokens = actualUsed !== null ? actualUsed : estimatedUsed;
+    const rawModel = String(chat.modelDisplayName || chat.responseModel || chat.model || '').trim();
+    const context = (usedTokens !== null || maxTokens !== null || rawModel)
+        ? { usedTokens, maxTokens, rawModel }
+        : null;
+
+    return (cache || speed || context) ? { cache, speed, context } : null;
+}
+
+function summarizeMetricSlots(slots, modelMap) {
+    const resolveModel = (raw) => {
+        const name = String(raw || '').trim();
+        if (!name) return null;
+        const lower = name.toLowerCase();
+        if (modelMap instanceof Map) {
+            const mapped = modelMap.get(lower);
+            if (mapped) return mapped;
+        } else if (modelMap && typeof modelMap === 'object') {
+            const mapped = modelMap[lower] || modelMap[name];
+            if (mapped) return mapped;
+        }
+        if (!/^MODEL_/i.test(name)) return name;
+        return name;
+    };
+
+    let totalRead = 0;
+    let totalWrite = 0;
+    let totalInput = 0;
+    let reqCount = 0;
+    let lastCache = null;
+
+    let sumTok = 0;
+    let sumSec = 0;
+    let lastSpeed = null;
+    let lastTtft = null;
+
+    let latestContext = null;
+    let lastKnownModel = '';
+    let latestContextModel = '';
+    const lastMaxByModel = new Map();
+
+    for (const slot of (Array.isArray(slots) ? slots : [])) {
+        if (!slot || typeof slot !== 'object') continue;
+        if (slot.cache) {
+            const c = slot.cache;
+            totalRead += c.readTokens;
+            totalWrite += c.writeTokens;
+            totalInput += c.totalTokens;
+            reqCount++;
+            lastCache = {
+                readTokens: c.readTokens,
+                writeTokens: c.writeTokens,
+                totalTokens: c.totalTokens,
+                hitRate: c.totalTokens > 0 ? c.readTokens / c.totalTokens : null,
+            };
+        }
+        if (slot.speed) {
+            const s = slot.speed;
+            if (s.ttft !== null && s.ttft !== undefined) {
+                lastTtft = s.ttft;
+            }
+            if (s.tps !== null && s.tps !== undefined && s.duration > 0 && s.responseTokens > 0) {
+                sumTok += s.responseTokens;
+                sumSec += s.duration;
+                lastSpeed = s;
+            }
+        }
+        if (slot.context) {
+            const ctx = slot.context;
+            if (ctx.rawModel) {
+                lastKnownModel = ctx.rawModel;
+            }
+            if (ctx.maxTokens !== null && ctx.maxTokens > 0) {
+                const maxKey = (ctx.rawModel || lastKnownModel || '').toLowerCase();
+                lastMaxByModel.set(maxKey, ctx.maxTokens);
+            }
+            if (ctx.usedTokens !== null && ctx.usedTokens !== undefined) {
+                latestContext = ctx;
+                latestContextModel = ctx.rawModel || lastKnownModel || '';
+            }
+        }
+    }
+
+    let context = null;
+    if (latestContext && latestContext.usedTokens !== null) {
+        const targetRawModel = latestContext.rawModel || latestContextModel;
+        const targetKey = targetRawModel.toLowerCase();
+        const resolvedMax = latestContext.maxTokens || lastMaxByModel.get(targetKey) || (!targetKey ? lastMaxByModel.get('') : null) || null;
+        const resolvedModel = resolveModel(targetRawModel);
+        context = {
+            usedTokens: latestContext.usedTokens,
+            maxTokens: resolvedMax,
+            usedFraction: resolvedMax ? latestContext.usedTokens / resolvedMax : null,
+            model: resolvedModel,
+        };
+    }
+
+    const cache = reqCount > 0
+        ? {
+            latest: lastCache,
+            session: {
+                readTokens: totalRead,
+                writeTokens: totalWrite,
+                totalTokens: totalInput,
+                hitRate: totalInput > 0 ? totalRead / totalInput : null,
+                requests: reqCount,
+            },
+        }
+        : null;
+
+    const speed = (lastSpeed || sumSec > 0 || lastTtft !== null)
+        ? {
+            latestTps: lastSpeed ? lastSpeed.tps : null,
+            sessionTps: sumSec > 0 ? sumTok / sumSec : null,
+            ttftSeconds: lastTtft,
+        }
+        : null;
+
+    return { context, cache, speed };
+}
+
 /**
  * 构造注入 dist/main.js 的主进程代码（使用 SIG_MAIN_START / SIG_MAIN_END 包裹，兼容无损卸载）
  * @param {string | null} hotCssPath 可选的 --watch-css 热重载路径
@@ -625,7 +826,11 @@ function buildMainTelemetryInjection(hotCssPath) {
         }`;
         })()
         : '';
-    const helpersSrc = normalizeQuotaSnapshot.toString();
+    const helpersSrc = [
+        normalizeQuotaSnapshot.toString(),
+        extractGeneratorSlot.toString(),
+        summarizeMetricSlots.toString(),
+    ].join('\n\n');
 
     return `\n${SIG_MAIN_START}\n(() => {
     try {
@@ -642,7 +847,7 @@ function buildMainTelemetryInjection(hotCssPath) {
         const LOCAL_ORIGIN_RE = /^https?:\\/\\/(?:127\\.0\\.0\\.1|localhost|\\[::1\\])(?::\\d+)?(?:\\/|$)/i;
         const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
         const RPC_SERVICE = '/exa.language_server_pb.LanguageServerService/';
-        const MAX_RPC_BYTES = 2 * 1024 * 1024;
+        const MAX_RPC_BYTES = 32 * 1024 * 1024;
         const protocolCache = new Map();
 
         let lsMod = null;
@@ -825,6 +1030,149 @@ function buildMainTelemetryInjection(hotCssPath) {
 
         // --- codex:metrics-fallback（仅在用户未装汉化包、缺少 ag-ctx:metrics 时兜底） ---
         const fallbackCache = new Map();
+        const metricsInflight = new Map();
+        const metricsSeq = new Map();
+        let summariesCache = { key: '', at: 0, data: null, pending: null };
+        let modelMapCache = { key: '', at: 0, map: new Map(), pending: null };
+
+        async function getCachedSummaries(ep, force) {
+            if (summariesCache.key !== ep.key) {
+                summariesCache = { key: ep.key, at: 0, data: null, pending: null };
+                fallbackCache.clear();
+                metricsInflight.clear();
+            }
+            const hasRunning = summariesCache.data && Object.values(summariesCache.data).some((s) => /RUNNING|BUSY|IN_PROGRESS/i.test(String(s && s.status || '')));
+            const ttl = hasRunning ? 1500 : 3000;
+            if (!force && summariesCache.data && (Date.now() - summariesCache.at) < ttl) {
+                return summariesCache.data;
+            }
+            if (summariesCache.pending) return summariesCache.pending;
+            const targetKey = ep.key;
+            summariesCache.pending = callLsRpc(ep, 'GetAllCascadeTrajectories', { excludeSubtrajectories: false }, 8000)
+                .then((res) => {
+                    const data = (res && res.trajectorySummaries && typeof res.trajectorySummaries === 'object')
+                        ? res.trajectorySummaries
+                        : {};
+                    if (summariesCache.key === targetKey) {
+                        summariesCache.data = data;
+                        summariesCache.at = Date.now();
+                    }
+                    return data;
+                })
+                .catch(() => (summariesCache.key === targetKey && summariesCache.data ? summariesCache.data : {}))
+                .finally(() => {
+                    if (summariesCache.key === targetKey) summariesCache.pending = null;
+                });
+            return summariesCache.pending;
+        }
+
+        async function getCachedModelMap(ep) {
+            if (modelMapCache.key !== ep.key) {
+                modelMapCache = { key: ep.key, at: 0, map: new Map(), pending: null };
+            }
+            if (modelMapCache.map.size > 0 && (Date.now() - modelMapCache.at) < 60000) {
+                return modelMapCache.map;
+            }
+            if (modelMapCache.pending) return modelMapCache.pending;
+            const targetKey = ep.key;
+            modelMapCache.pending = callLsRpc(ep, 'GetUserStatus', {}, 6000)
+                .then((userRes) => {
+                    const map = new Map();
+                    const cfgs = (userRes && userRes.userStatus && userRes.userStatus.cascadeModelConfigData && userRes.userStatus.cascadeModelConfigData.clientModelConfigs) || [];
+                    for (const c of cfgs) {
+                        if (!c || !c.label) continue;
+                        [c.modelId, c.modelOrAlias && c.modelOrAlias.model, c.modelOrAlias && c.modelOrAlias.alias].filter(Boolean).forEach((k) => {
+                            map.set(String(k).toLowerCase(), c.label);
+                        });
+                    }
+                    if (modelMapCache.key === targetKey) {
+                        modelMapCache.map = map;
+                        modelMapCache.at = Date.now();
+                    }
+                    return map;
+                })
+                .catch(() => (modelMapCache.key === targetKey ? modelMapCache.map : new Map()))
+                .finally(() => {
+                    if (modelMapCache.key === targetKey) modelMapCache.pending = null;
+                });
+            return modelMapCache.pending;
+        }
+
+        async function scanGeneratorMetadata(ep, id, startOffset, initialSlots, initialSlotKeys) {
+            let offset = startOffset;
+            const slots = Array.isArray(initialSlots) ? initialSlots.slice(0, startOffset) : [];
+            const slotKeys = Array.isArray(initialSlotKeys) ? initialSlotKeys.slice(0, startOffset) : [];
+            const visitedOffsets = new Set();
+            let firstPageKey = '';
+            let prevPageKey = '';
+            let dupStreak = 0;
+            for (let pageIdx = 0; pageIdx < 256; pageIdx++) {
+                if (visitedOffsets.has(offset)) break;
+                visitedOffsets.add(offset);
+                const res = await callLsRpc(ep, 'GetCascadeTrajectoryGeneratorMetadata', {
+                    cascadeId: id,
+                    generatorMetadataOffset: offset,
+                    includeMessages: false,
+                }, 8000);
+                const batch = Array.isArray(res && res.generatorMetadata)
+                    ? res.generatorMetadata
+                    : (Array.isArray(res && res.generatorMetadatas) ? res.generatorMetadatas : []);
+                if (batch.length === 0) {
+                    return { offset, slots, slotKeys, emptyAtStart: pageIdx === 0 && startOffset > 0 };
+                }
+                if (pageIdx === 0 && startOffset > 0 && Array.isArray(initialSlotKeys) && batch.length >= startOffset) {
+                    let prefixMatches = true;
+                    let prefixHasChat = false;
+                    for (let k = 0; k < startOffset; k++) {
+                        let bk = '';
+                        try { bk = JSON.stringify(batch[k]); } catch {}
+                        if (bk !== initialSlotKeys[k]) {
+                            prefixMatches = false;
+                            break;
+                        }
+                        if (batch[k] && batch[k].chatModel && typeof batch[k].chatModel === 'object') {
+                            prefixHasChat = true;
+                        }
+                    }
+                    if (prefixMatches && (prefixHasChat || startOffset >= 2)) {
+                        const tail = batch.slice(startOffset);
+                        for (let i = 0; i < tail.length; i++) {
+                            slots[offset + i] = extractGeneratorSlot(tail[i]);
+                            let tk = '';
+                            try { tk = JSON.stringify(tail[i]); } catch {}
+                            slotKeys[offset + i] = tk;
+                        }
+                        offset += tail.length;
+                        break;
+                    }
+                }
+                let pageKey = '';
+                try { pageKey = JSON.stringify(batch); } catch {}
+                const hasChat = batch.some((item) => item && item.chatModel && typeof item.chatModel === 'object');
+                if (pageIdx === 0) {
+                    firstPageKey = pageKey;
+                } else if (pageKey && (pageKey === prevPageKey || pageKey === firstPageKey)) {
+                    dupStreak++;
+                    if (hasChat || batch.length > 1 || dupStreak >= 2) {
+                        break;
+                    }
+                } else {
+                    dupStreak = 0;
+                }
+                prevPageKey = pageKey;
+                for (let i = 0; i < batch.length; i++) {
+                    slots[offset + i] = extractGeneratorSlot(batch[i]);
+                    let ik = '';
+                    try { ik = JSON.stringify(batch[i]); } catch {}
+                    slotKeys[offset + i] = ik;
+                }
+                offset += batch.length;
+            }
+            slots.length = offset;
+            slotKeys.length = offset;
+            return { offset, slots, slotKeys, emptyAtStart: false };
+        }
+
         try { _el.ipcMain.removeHandler('codex:metrics-fallback'); } catch {}
         _el.ipcMain.handle('codex:metrics-fallback', async (event, rawId, force) => {
             try {
@@ -835,109 +1183,120 @@ function buildMainTelemetryInjection(hotCssPath) {
                 const ep = getEndpoint();
                 if (!ep) return { status: 'offline', running: false, conversationId: id };
 
-                const hit = fallbackCache.get(id);
-                if (hit && !force && hit.key === ep.key && (Date.now() - hit.at) < (hit.payload.running ? 1400 : 6000)) {
-                    return hit.payload;
+                const wantForce = Boolean(force);
+                const existingInflight = metricsInflight.get(id);
+                if (!wantForce && existingInflight && existingInflight.key === ep.key) {
+                    return existingInflight.promise;
                 }
 
-                const sumRes = await callLsRpc(ep, 'GetAllCascadeTrajectories', { excludeSubtrajectories: false });
-                const summary = sumRes && sumRes.trajectorySummaries && sumRes.trajectorySummaries[id];
-                if (!summary) return { status: 'new', running: false, conversationId: id };
-                const running = /RUNNING|BUSY|IN_PROGRESS/i.test(String(summary.status || ''));
+                const seq = (metricsSeq.get(id) || 0) + 1;
+                metricsSeq.set(id, seq);
 
-                const [userRes, metaRes] = await Promise.allSettled([
-                    callLsRpc(ep, 'GetUserStatus', {}),
-                    callLsRpc(ep, 'GetCascadeTrajectoryGeneratorMetadata', { cascadeId: id, startIndex: 0 }),
-                ]);
+                const work = (async () => {
+                    let summaries = {};
+                    try {
+                        summaries = await getCachedSummaries(ep, wantForce);
+                    } catch {}
+                    const summary = summaries && summaries[id];
+                    const statusStr = String(summary && summary.status || '');
+                    const running = /RUNNING|BUSY|IN_PROGRESS/i.test(statusStr);
+                    const settled = /IDLE|WAITING_FOR_USER|DONE|COMPLETED|CANCELLED|CANCELED|STOPPED|FAILED|ERROR/i.test(statusStr);
+                    const rawStepCount = summary && summary.stepCount !== undefined ? Number(summary.stepCount) : NaN;
+                    const stepCount = Number.isFinite(rawStepCount) ? rawStepCount : null;
+                    const rawLastInputIdx = summary && summary.lastUserInputStepIndex !== undefined ? Number(summary.lastUserInputStepIndex) : NaN;
+                    const lastInputIdx = Number.isFinite(rawLastInputIdx) ? rawLastInputIdx : null;
+                    const mark = JSON.stringify([
+                        stepCount,
+                        (summary && summary.lastModifiedTime) || null,
+                        statusStr || null,
+                        lastInputIdx,
+                    ]);
 
-                const modelMap = new Map();
-                if (userRes.status === 'fulfilled' && userRes.value) {
-                    const cfgs = (userRes.value.userStatus && userRes.value.userStatus.cascadeModelConfigData && userRes.value.userStatus.cascadeModelConfigData.clientModelConfigs) || [];
-                    for (const c of cfgs) {
-                        if (!c || !c.label) continue;
-                        [c.modelId, c.modelOrAlias && c.modelOrAlias.model, c.modelOrAlias && c.modelOrAlias.alias].filter(Boolean).forEach((k) => {
-                            modelMap.set(String(k).toLowerCase(), c.label);
-                        });
+                    const hit = fallbackCache.get(id);
+                    if (hit && !wantForce && hit.key === ep.key && hit.mark === mark && (Date.now() - hit.at) < (hit.payload.running ? 1400 : 6000)) {
+                        fallbackCache.delete(id);
+                        fallbackCache.set(id, hit);
+                        return hit.payload;
                     }
+
+                    const strictlyAdvanced = Boolean(
+                        hit &&
+                        stepCount !== null && hit.stepCount !== null && stepCount > hit.stepCount &&
+                        (lastInputIdx === null || hit.lastInputIdx === null || lastInputIdx >= hit.lastInputIdx)
+                    );
+                    const sameStepUnsettled = Boolean(
+                        hit &&
+                        stepCount !== null && hit.stepCount !== null && stepCount === hit.stepCount &&
+                        !hit.settled && hit.mark === mark
+                    );
+                    const canIncremental = Boolean(
+                        hit &&
+                        hit.key === ep.key &&
+                        hit.offset > 0 &&
+                        Array.isArray(hit.slots) &&
+                        (strictlyAdvanced || sameStepUnsettled)
+                    );
+
+                    const [modelMap, initialScan] = await Promise.all([
+                        getCachedModelMap(ep),
+                        scanGeneratorMetadata(
+                            ep,
+                            id,
+                            canIncremental ? Math.max(0, hit.offset - 1) : 0,
+                            canIncremental ? hit.slots : null,
+                            canIncremental ? hit.slotKeys : null
+                        ),
+                    ]);
+
+                    let scan = initialScan;
+                    if (scan.emptyAtStart) {
+                        scan = await scanGeneratorMetadata(ep, id, 0, null, null);
+                    }
+
+                    const { context, cache, speed } = summarizeMetricSlots(scan.slots, modelMap);
+                    if (!summary && !context && !cache && !speed) {
+                        return { status: 'new', running: false, conversationId: id };
+                    }
+
+                    const payload = {
+                        status: (context || speed || cache) ? 'ready' : 'waiting',
+                        running,
+                        conversationId: id,
+                        context,
+                        cache,
+                        speed,
+                    };
+                    if (metricsSeq.get(id) !== seq) {
+                        const newer = fallbackCache.get(id);
+                        if (newer) return newer.payload;
+                        const newerInflight = metricsInflight.get(id);
+                        if (newerInflight && newerInflight.promise !== work) return newerInflight.promise;
+                        return payload;
+                    }
+                    fallbackCache.delete(id);
+                    fallbackCache.set(id, {
+                        key: ep.key,
+                        mark,
+                        settled,
+                        stepCount,
+                        lastInputIdx,
+                        offset: scan.offset,
+                        slots: scan.slots,
+                        slotKeys: scan.slotKeys,
+                        at: Date.now(),
+                        payload,
+                    });
+                    if (fallbackCache.size > 24) fallbackCache.delete(fallbackCache.keys().next().value);
+                    return payload;
+                })();
+
+                const tracked = { key: ep.key, promise: work };
+                metricsInflight.set(id, tracked);
+                try {
+                    return await work;
+                } finally {
+                    if (metricsInflight.get(id) === tracked) metricsInflight.delete(id);
                 }
-
-                const gens = metaRes.status === 'fulfilled' && metaRes.value
-                    ? (metaRes.value.generatorMetadata || metaRes.value.generatorMetadatas || [])
-                    : [];
-
-                let lastChat = null;
-                let totalRead = 0, totalWrite = 0, totalInput = 0, reqCount = 0, lastCache = null;
-                let sumTok = 0, sumSec = 0, lastSpeed = null, lastTtft = null;
-
-                const parseDur = (v) => {
-                    if (typeof v === 'number' && Number.isFinite(v)) return v;
-                    if (typeof v === 'string' && /^\\d+(?:\\.\\d+)?s$/.test(v)) return Number(v.slice(0, -1));
-                    if (v && typeof v === 'object') return Number(v.seconds ?? 0) + Number(v.nanos ?? 0) / 1e9;
-                    return null;
-                };
-
-                for (const g of gens) {
-                    const chat = g && g.chatModel;
-                    if (!chat || typeof chat !== 'object') continue;
-                    lastChat = chat;
-                    const u = chat.usage || {};
-                    const inp = Number(u.inputTokens);
-                    const rd = Number(u.cacheReadTokens ?? 0);
-                    const wr = Number(u.cacheWriteTokens ?? 0);
-                    if (Number.isFinite(inp) && inp >= 0) {
-                        const tot = inp + (Number.isFinite(rd) ? rd : 0) + (Number.isFinite(wr) ? wr : 0);
-                        totalRead += Number.isFinite(rd) ? rd : 0;
-                        totalWrite += Number.isFinite(wr) ? wr : 0;
-                        totalInput += tot;
-                        reqCount++;
-                        lastCache = { readTokens: rd, writeTokens: wr, totalTokens: tot, hitRate: tot > 0 ? rd / tot : null };
-                    }
-                    const ttft = parseDur(chat.timeToFirstToken);
-                    if (ttft !== null) lastTtft = ttft;
-                    const dur = parseDur(chat.streamingDuration);
-                    const vis = u.responseOutputTokens !== undefined ? Number(u.responseOutputTokens) : Number(u.outputTokens);
-                    if (Number.isFinite(vis) && vis > 0 && dur !== null && dur >= 0.3) {
-                        sumTok += vis;
-                        sumSec += dur;
-                        lastSpeed = { tps: vis / dur, responseTokens: vis, duration: dur };
-                    }
-                }
-
-                let context = null;
-                if (lastChat) {
-                    const cm = lastChat.chatStartMetadata && lastChat.chatStartMetadata.contextWindowMetadata;
-                    const used = cm ? Number(cm.estimatedTokensUsed) : NaN;
-                    const max = cm ? Number(cm.maxContextTokens) : NaN;
-                    const rawModel = String(lastChat.modelDisplayName || lastChat.responseModel || lastChat.model || '');
-                    const modelLabel = (rawModel && !/^MODEL_/i.test(rawModel)) ? rawModel : (modelMap.get(rawModel.toLowerCase()) || rawModel || null);
-                    if (Number.isFinite(used)) {
-                        context = {
-                            usedTokens: used,
-                            maxTokens: Number.isFinite(max) && max > 0 ? max : null,
-                            usedFraction: Number.isFinite(max) && max > 0 ? used / max : null,
-                            model: modelLabel,
-                        };
-                    }
-                }
-
-                const payload = {
-                    status: context ? 'ready' : 'waiting',
-                    running,
-                    conversationId: id,
-                    context,
-                    cache: reqCount > 0 ? {
-                        latest: lastCache,
-                        session: { readTokens: totalRead, writeTokens: totalWrite, totalTokens: totalInput, hitRate: totalInput > 0 ? totalRead / totalInput : null, requests: reqCount },
-                    } : null,
-                    speed: (lastSpeed || sumSec > 0 || lastTtft !== null) ? {
-                        latestTps: lastSpeed ? lastSpeed.tps : null,
-                        sessionTps: sumSec > 0 ? sumTok / sumSec : null,
-                        ttftSeconds: lastTtft,
-                    } : null,
-                };
-                fallbackCache.set(id, { key: ep.key, at: Date.now(), payload });
-                if (fallbackCache.size > 24) fallbackCache.delete(fallbackCache.keys().next().value);
-                return payload;
             } catch {
                 return { status: 'error', running: false };
             }
@@ -2559,6 +2918,13 @@ function buildPreloadTelemetryInjection() {
                 }
                 if (targetId !== activeConvId) return;
                 if (res) {
+                    if (res.status === 'error') {
+                        if (!lastMetrics || lastMetrics.conversationId !== targetId) {
+                            lastMetrics = res;
+                            renderData();
+                        }
+                        return;
+                    }
                     lastMetrics = res;
                     const nowRunning = Boolean(res.running);
                     const nextModelHint = (res.context && res.context.model) || '';
@@ -2671,6 +3037,8 @@ module.exports = {
     formatCompactNum,
     formatResetCountdown,
     normalizeQuotaSnapshot,
+    extractGeneratorSlot,
+    summarizeMetricSlots,
     buildMainTelemetryInjection,
     buildPreloadTelemetryInjection,
 };

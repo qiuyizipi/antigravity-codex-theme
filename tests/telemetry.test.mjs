@@ -231,6 +231,103 @@ test('generated main & preload telemetry scripts pass vm.Script syntax validatio
     assert.ok(preloadScript.includes('45000'));
     assert.ok(preloadScript.includes('15000'));
     assert.ok(mainNoWatch.includes('10000'));
+    assert.ok(mainNoWatch.includes('generatorMetadataOffset'));
+    assert.ok(mainNoWatch.includes('includeMessages: false'));
+    assert.ok(mainNoWatch.includes('32 * 1024 * 1024'));
+    assert.equal(mainNoWatch.includes('startIndex: 0'), false);
+});
+
+test('extractGeneratorSlot & summarizeMetricSlots handle trailing empty steps, usage context fallback, TTFT spikes, and durations', () => {
+    const slots = [
+        // 1) Step 1: normal response with string duration, thinking subtract, and usage fallback (no estimatedTokensUsed)
+        telemetry.extractGeneratorSlot({
+            chatModel: {
+                model: 'MODEL_GEMINI_4_NEON_XHIGH',
+                timeToFirstToken: { seconds: 1, nanos: 200_000_000 },
+                streamingDuration: '2.5s',
+                usage: {
+                    inputTokens: '1000',
+                    cacheReadTokens: '4000',
+                    cacheWriteTokens: '500',
+                    outputTokens: '500',
+                    thinkingOutputTokens: '200',
+                },
+                chatStartMetadata: {
+                    contextWindowMetadata: {
+                        maxContextTokens: '1000000',
+                    },
+                },
+            },
+        }),
+        // 2) Step 2: TTFT spike glitch (ttft >= 2 && dur < 1 && ttft/dur >= 20) -> speed filtered, valid estimatedTokensUsed retained
+        telemetry.extractGeneratorSlot({
+            chatModel: {
+                model: 'MODEL_GEMINI_4_NEON_XHIGH',
+                timeToFirstToken: '10s',
+                streamingDuration: '0.4s',
+                usage: {
+                    responseOutputTokens: 100,
+                },
+                chatStartMetadata: {
+                    contextWindowMetadata: {
+                        estimatedTokensUsed: 12000,
+                        maxContextTokens: 1000000,
+                    },
+                },
+            },
+        }),
+        // 3) Step 3: trailing non-chat / empty step must NOT wipe previous context/speed
+        telemetry.extractGeneratorSlot({ toolCallOnly: true }),
+        telemetry.extractGeneratorSlot({ chatModel: {} }),
+    ];
+
+    assert.equal(slots[0].speed.tps, 120); // (500 - 200) / 2.5
+    assert.equal(slots[0].context.usedTokens, 5800); // 1000 + 4000 + 500 + (500 - 200)
+    assert.equal(slots[1].speed.tps, null); // spike filtered
+    assert.equal(slots[1].speed.ttft, 10);
+    assert.equal(slots[2], null);
+    assert.equal(slots[3], null);
+
+    const modelMap = new Map([['model_gemini_4_neon_xhigh', 'Gemini 4 Neon (XHigh)']]);
+    const summary = telemetry.summarizeMetricSlots(slots, modelMap);
+    assert.equal(summary.context.usedTokens, 12000);
+    assert.equal(summary.context.maxTokens, 1000000);
+    assert.ok(Math.abs(summary.context.usedFraction - 0.012) < 1e-9);
+    assert.equal(summary.context.model, 'Gemini 4 Neon (XHigh)');
+    assert.equal(summary.speed.latestTps, 120);
+    assert.equal(summary.speed.sessionTps, 120);
+    assert.equal(summary.speed.ttftSeconds, 10);
+    assert.equal(summary.cache.session.requests, 1);
+    assert.equal(summary.cache.session.readTokens, 4000);
+
+    // 4) Switching model without usedTokens must NOT mix Model B's maxContextTokens into Model A's usedTokens
+    const switchSlots = [
+        telemetry.extractGeneratorSlot({
+            chatModel: {
+                model: 'MODEL_A',
+                chatStartMetadata: {
+                    contextWindowMetadata: {
+                        estimatedTokensUsed: 140000,
+                        maxContextTokens: 200000,
+                    },
+                },
+            },
+        }),
+        telemetry.extractGeneratorSlot({
+            chatModel: {
+                model: 'MODEL_B',
+                chatStartMetadata: {
+                    contextWindowMetadata: {
+                        maxContextTokens: 400000,
+                    },
+                },
+            },
+        }),
+    ];
+    const switchSummary = telemetry.summarizeMetricSlots(switchSlots, { model_a: 'Model A', model_b: 'Model B' });
+    assert.equal(switchSummary.context.model, 'Model A');
+    assert.equal(switchSummary.context.maxTokens, 200000);
+    assert.ok(Math.abs(switchSummary.context.usedFraction - 0.7) < 1e-9);
 });
 
 test('normalizeQuotaSnapshot unwraps RetrieveUserQuotaSummary.response with both 5h and weekly windows', () => {
@@ -590,4 +687,200 @@ test('non-destructive temp ASAR patch and strip round-trip preserves syntax and 
     } finally {
         if (fs.existsSync(tmpAsar)) fs.unlinkSync(tmpAsar);
     }
+});
+
+test('codex:metrics-fallback handles pagination, offset-ignoring repeats, same-step rewrite, and concurrent endpoint switch', async () => {
+    const handlers = new Map();
+    const convId = '11111111-2222-3333-4444-555555555555';
+    let lsPort = 1001;
+    let mode = 'paginated';
+    let summaryStatus = 'CASCADE_RUN_STATUS_IDLE';
+    let summaryMod = '2026-12-12T00:00:01Z';
+    let stepCount = 5;
+    let firstPageHits = 0;
+
+    const genA = {
+        chatModel: {
+            model: 'MODEL_A',
+            streamingDuration: '2s',
+            usage: { apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', inputTokens: '100', cacheReadTokens: '1000', outputTokens: '200' },
+            chatStartMetadata: { contextWindowMetadata: { estimatedTokensUsed: 1300, maxContextTokens: 100000 } },
+        },
+    };
+    const genB = {
+        chatModel: {
+            model: 'MODEL_A',
+            streamingDuration: '1s',
+            usage: { apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', inputTokens: '200', cacheReadTokens: '2000', outputTokens: '100' },
+            chatStartMetadata: { contextWindowMetadata: { estimatedTokensUsed: 2300, maxContextTokens: 100000 } },
+        },
+    };
+
+    let releaseOldPortScan = null;
+    const oldPortGate = new Promise((r) => { releaseOldPortScan = r; });
+
+    function fakeRequest(opts, cb) {
+        const chunks = [];
+        const listeners = new Map();
+        const reqObj = {
+            on(ev, fn) { listeners.set(ev, fn); },
+            write(d) { chunks.push(Buffer.from(d)); },
+            destroy() {},
+            end() {
+                const method = String(opts.path || '').split('/').pop();
+                const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+                const port = Number(opts.port);
+
+                const reply = (obj) => {
+                    const resHandlers = new Map();
+                    const resObj = {
+                        statusCode: 200,
+                        on(ev, fn) { resHandlers.set(ev, fn); },
+                        destroy() {},
+                    };
+                    cb(resObj);
+                    queueMicrotask(() => {
+                        if (resHandlers.get('data')) resHandlers.get('data')(Buffer.from(JSON.stringify(obj), 'utf8'));
+                        if (resHandlers.get('end')) resHandlers.get('end')();
+                    });
+                };
+
+                if (method === 'GetUserStatus') {
+                    return reply({ userStatus: { cascadeModelConfigData: { clientModelConfigs: [{ label: 'Model A', modelId: 'MODEL_A' }] } } });
+                }
+                if (method === 'GetAllCascadeTrajectories') {
+                    return reply({
+                        trajectorySummaries: {
+                            [convId]: { stepCount, status: summaryStatus, lastModifiedTime: summaryMod },
+                        },
+                    });
+                }
+                if (method === 'GetCascadeTrajectoryGeneratorMetadata') {
+                    assert.equal(body.includeMessages, false);
+                    assert.equal('startIndex' in body, false);
+                    if (mode === 'paginated') {
+                        const off = Number(body.generatorMetadataOffset || 0);
+                        if (off === 0) return reply({ generatorMetadata: [genA] });
+                        if (off === 1) return reply({ generatorMetadata: [genB] });
+                        return reply({ generatorMetadata: [] });
+                    }
+                    if (mode === 'ignore-offset') {
+                        firstPageHits++;
+                        return reply({ generatorMetadata: [genA, genB] });
+                    }
+                    if (mode === 'rewritten') {
+                        const off = Number(body.generatorMetadataOffset || 0);
+                        const editedA = JSON.parse(JSON.stringify(genA));
+                        editedA.chatModel.usage.cacheReadTokens = '5000';
+                        if (off === 0) return reply({ generatorMetadata: [editedA] });
+                        if (off === 1) return reply({ generatorMetadata: [genB] });
+                        return reply({ generatorMetadata: [] });
+                    }
+                    if (mode === 'concurrent-switch') {
+                        const off = Number(body.generatorMetadataOffset || 0);
+                        if (port === 1001) {
+                            void oldPortGate.then(() => {
+                                if (off === 0) reply({ generatorMetadata: [genA] });
+                                else reply({ generatorMetadata: [] });
+                            });
+                            return;
+                        }
+                        if (off === 0) return reply({ generatorMetadata: [genB] });
+                        return reply({ generatorMetadata: [] });
+                    }
+                }
+                reply({});
+            },
+        };
+        return reqObj;
+    }
+
+    const fakeRequire = (id) => {
+        if (id === 'electron') {
+            return {
+                ipcMain: {
+                    removeHandler(ch) { handlers.delete(ch); },
+                    handle(ch, fn) { handlers.set(ch, fn); },
+                },
+            };
+        }
+        if (id === 'fs') return fs;
+        if (id === 'http' || id === 'https') return { request: fakeRequest };
+        if (id === './languageServer') {
+            return {
+                getLsPort: () => lsPort,
+                getLsCsrfToken: () => 'test-csrf',
+                getLsProcess: () => null,
+            };
+        }
+        throw new Error('Unexpected require: ' + id);
+    };
+
+    const mainSrc = telemetry.buildMainTelemetryInjection(null);
+    vm.runInNewContext(mainSrc, {
+        require: fakeRequire,
+        console,
+        setTimeout,
+        clearTimeout,
+        Promise,
+        Map,
+        Set,
+        URL,
+        Buffer,
+        Date,
+        Math,
+        Number,
+        String,
+        Boolean,
+        Array,
+        Object,
+        JSON,
+        RegExp,
+        Error,
+    });
+
+    const invokeMetrics = (force) => handlers.get('codex:metrics-fallback')(
+        { senderFrame: { url: 'http://127.0.0.1:3000/' } },
+        convId,
+        Boolean(force)
+    );
+
+    // 1) Normal multi-page pagination
+    const r1 = await invokeMetrics(true);
+    assert.equal(r1.status, 'ready');
+    assert.equal(r1.cache.session.requests, 2);
+    assert.equal(r1.cache.session.readTokens, 3000);
+
+    // 2) Offset-ignoring RPC across incremental refreshes must NOT accumulate duplicates
+    mode = 'ignore-offset';
+    stepCount = 6;
+    const r2 = await invokeMetrics(true);
+    assert.equal(r2.cache.session.requests, 2);
+    stepCount = 7;
+    const r3 = await invokeMetrics(true);
+    assert.equal(r3.cache.session.requests, 2);
+    assert.ok(firstPageHits >= 2);
+
+    // 3) Same stepCount rewrite with changed lastModifiedTime rescans from 0
+    mode = 'rewritten';
+    summaryMod = '2026-12-12T00:00:09Z';
+    const r4 = await invokeMetrics(true);
+    assert.equal(r4.cache.session.requests, 2);
+    assert.equal(r4.cache.session.readTokens, 7000);
+
+    // 4) Stale old-port scan finishing late after endpoint switch must NOT overwrite new-port cache
+    mode = 'concurrent-switch';
+    lsPort = 1001;
+    stepCount = 8;
+    summaryMod = '2026-12-12T00:00:10Z';
+    const stalePromise = invokeMetrics(true);
+    await new Promise((r) => setTimeout(r, 20));
+    lsPort = 1002;
+    const freshRes = await invokeMetrics(true);
+    assert.equal(freshRes.context.usedTokens, 2300);
+    releaseOldPortScan();
+    const staleRes = await stalePromise;
+    assert.equal(staleRes.context.usedTokens, 2300);
+    const afterPoll = await invokeMetrics(false);
+    assert.equal(afterPoll.context.usedTokens, 2300);
 });
